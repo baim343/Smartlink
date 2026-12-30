@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="ms">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Duit Saya</title>
+<style>
+:root{--bg:#f3f5f2;--card:#fff;--ink:#17251d;--line:#d8e0da;--go:#17734a;--bad:#c23b32;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1712;--card:#19241d;--ink:#e8f0ea;--line:#2e3d33;--go:#45b783;--bad:#ef7168}}
+*{box-sizing:border-box;margin:0}
+body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--ink);padding:12px;max-width:520px;margin:auto}
+section{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px}
+h2{font-size:15px;margin-bottom:10px}
+input,select,button{font:inherit;width:100%;padding:11px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);margin-bottom:8px}
+button{font-weight:600;cursor:pointer}
+.main{background:var(--go);border-color:var(--go);color:#fff}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.big{font-size:30px;font-weight:700}
+.line{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-top:1px solid var(--line)}
+.line button{width:auto;margin:0;padding:5px 10px}
+.bar{height:8px;background:var(--line);border-radius:4px;margin:4px 0 10px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--go)}
+.plus{color:var(--go)}.minus{color:var(--bad)}
+.chart{display:flex;gap:8px;height:110px;align-items:flex-end;text-align:center;font-size:12px}
+.chart div{flex:1}.chart i{display:block;background:var(--go);border-radius:4px 4px 0 0}
+</style>
+</head>
+<body>
+<input type="month" id="month" aria-label="Bulan">
+<section>
+  <div>Baki bulan ini</div><div class="big" id="bal"></div>
+  <div class="two"><div class="plus" id="in"></div><div class="minus" id="out"></div></div>
+</section>
+<section>
+  <h2>Tambah transaksi</h2>
+  <form id="form">
+    <div class="two">
+      <select id="type"><option value="out">Belanja</option><option value="in">Pendapatan</option></select>
+      <input id="amt" type="number" step="0.01" min="0.01" inputmode="decimal" placeholder="Jumlah (RM)" required>
+    </div>
+    <div class="two"><select id="cat"></select><input id="date" type="date" required></div>
+    <input id="note" placeholder="Nota (pilihan)" maxlength="60">
+    <button class="main">Simpan</button>
+  </form>
+</section>
+<section><h2>Belanja ikut kategori dan bajet</h2><div id="cats"></div><button id="budget">Tetapkan bajet</button></section>
+<section><h2>Belanja 6 bulan</h2><div class="chart" id="trend"></div></section>
+<section><h2>Matlamat simpanan</h2><div id="goals"></div><button id="newGoal">Tambah matlamat</button></section>
+<section><h2>Hutang</h2><div id="debts"></div><button id="newDebt">Tambah hutang</button></section>
+<section><h2>Transaksi</h2><div id="list"></div></section>
+<section>
+  <h2>Data</h2>
+  <div class="two"><button id="backup">Simpan backup</button><button id="csv">Eksport Excel (CSV)</button></div>
+  <label>Pulihkan backup<input type="file" id="restore" accept=".json"></label>
+</section>
+<script>
+const KEY = 'duitsaya-v1';
+const CATS = {out: ['Makanan','Pengangkutan','Bil & utiliti','Rumah','Keluarga','Kesihatan','Hiburan','Lain-lain'], in: ['Gaji','Bisnes','Sampingan','Lain-lain']};
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const rm = c => (c < 0 ? '-' : '') + 'RM ' + (Math.abs(c) / 100).toLocaleString('en-MY', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const local = d => new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+let db = {tx: [], budget: {}, goals: [], debts: []};
+try { db = {...db, ...JSON.parse(localStorage.getItem(KEY))}; } catch {}
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(db)); }
+  catch { alert('Gagal simpan. Jangan guna mod Incognito.'); }
+  render();
+}
+function ask(text) {
+  const v = prompt(text);
+  if (v === null) return null;
+  const c = Math.round(Number(v.replace(/,/g, '')) * 100);
+  if (c > 0 || c === 0) return c;
+  alert('Masukkan nombor sahaja'); return null;
+}
+const sum = list => list.reduce((t, x) => t + x.amt, 0);
+const of = (m, type) => db.tx.filter(x => x.type === type && x.date.startsWith(m));
+const bar = (v, max) => `<div class="bar"><i style="width:${Math.min(100, max ? v / max * 100 : 0)}%;${v > max ? 'background:var(--bad)' : ''}"></i></div>`;
+
+function render() {
+  const m = $('month').value, inc = sum(of(m, 'in')), out = of(m, 'out'), spent = sum(out);
+  $('bal').textContent = rm(inc - spent);
+  $('in').textContent = 'Masuk ' + rm(inc);
+  $('out').textContent = 'Keluar ' + rm(spent);
+  $('cats').innerHTML = CATS.out.map(c => {
+    const v = sum(out.filter(x => x.cat === c)), b = db.budget[c];
+    return v || b ? `<div>${c}: ${rm(v)}${b ? ' / ' + rm(b) + (v > b ? ' <b class="minus">lebih bajet</b>' : '') : ''}</div>${bar(v, b || spent)}` : '';
+  }).join('') || '<p>Belum ada belanja.</p>';
+
+  const [y, mo] = m.split('-').map(Number);
+  const months = [5,4,3,2,1,0].map(i => new Date(y, mo - 1 - i, 1)).map(d => ({d, v: sum(of(local(d).slice(0, 7), 'out'))}));
+  const max = Math.max(1, ...months.map(x => x.v));
+  $('trend').innerHTML = months.map(x => `<div>${Math.round(x.v / 100)}<i style="height:${x.v / max * 70}px"></i>${x.d.toLocaleString('ms-MY', {month: 'short'})}</div>`).join('');
+
+  $('goals').innerHTML = db.goals.map((g, i) => `<div class="line"><span>${esc(g.name)}<br>${rm(g.saved)} / ${rm(g.target)}</span><span><button data-a="save" data-i="${i}">+ Simpan</button> <button data-a="delGoal" data-i="${i}">Padam</button></span></div>${bar(Math.min(g.saved, g.target), g.target)}`).join('');
+  $('debts').innerHTML = db.debts.map((d, i) => `<div class="line"><span>${esc(d.name)}<br>${d.left ? 'Baki ' + rm(d.left) : 'Selesai'}</span><span><button data-a="pay" data-i="${i}">Bayar</button> <button data-a="delDebt" data-i="${i}">Padam</button></span></div>`).join('');
+  $('list').innerHTML = db.tx.filter(x => x.date.startsWith(m)).sort((a, b) => b.date.localeCompare(a.date)).map(x =>
+    `<div class="line"><span>${esc(x.note || x.cat)}<br><small>${x.date}, ${esc(x.cat)}</small></span><span><b class="${x.type === 'in' ? 'plus' : 'minus'}">${x.type === 'in' ? '+' : '-'}${rm(x.amt)}</b> <button data-a="del" data-i="${esc(x.id)}" aria-label="Padam">✕</button></span></div>`).join('') || '<p>Tiada transaksi bulan ini.</p>';
+}
+
+document.body.onclick = e => {
+  const {a, i} = e.target.dataset;
+  if (!a) return;
+  if (a === 'save' || a === 'pay') {
+    const v = ask(a === 'save' ? 'Berapa disimpan (RM)?' : 'Berapa dibayar (RM)?');
+    if (v === null) return;
+    if (a === 'save') db.goals[i].saved += v;
+    else {
+      db.debts[i].left = Math.max(0, db.debts[i].left - v);
+      if (v && confirm('Rekod juga sebagai belanja?')) db.tx.push({id: String(Date.now()), type: 'out', amt: v, cat: 'Lain-lain', date: local(new Date()), note: 'Bayar ' + db.debts[i].name});
+    }
+  } else {
+    if (!confirm('Padam?')) return;
+    if (a === 'del') db.tx = db.tx.filter(x => x.id !== i);
+    else db[a === 'delGoal' ? 'goals' : 'debts'].splice(i, 1);
+  }
+  save();
+};
+$('form').onsubmit = e => {
+  e.preventDefault();
+  db.tx.push({id: String(Date.now()), type: $('type').value, amt: Math.round($('amt').value * 100), cat: $('cat').value, date: $('date').value, note: $('note').value.trim()});
+  $('month').value = $('date').value.slice(0, 7);
+  $('amt').value = $('note').value = '';
+  save();
+};
+const fillCats = () => $('cat').innerHTML = CATS[$('type').value].map(c => `<option>${c}</option>`).join('');
+$('type').onchange = fillCats;
+$('budget').onclick = () => {
+  for (const c of CATS.out) {
+    const v = ask(`Bajet bulanan ${c} (RM). 0 = tiada, Cancel = berhenti`);
+    if (v === null) break;
+    db.budget[c] = v;
+  }
+  save();
+};
+$('newGoal').onclick = () => {
+  const name = prompt('Nama matlamat'); if (!name) return;
+  const target = ask('Sasaran (RM)');
+  if (target) { db.goals.push({name, target, saved: 0}); save(); }
+};
+$('newDebt').onclick = () => {
+  const name = prompt('Nama hutang'); if (!name) return;
+  const left = ask('Baki hutang (RM)');
+  if (left) { db.debts.push({name, left}); save(); }
+};
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], {type}));
+  a.download = name; a.click();
+}
+$('backup').onclick = () => download('duit-backup-' + local(new Date()) + '.json', JSON.stringify(db), 'application/json');
+$('csv').onclick = () => {
+  const q = v => '"' + String(v).replace(/^[=+\-@]/, "'$&").replace(/"/g, '""') + '"';
+  download('duit.csv', '\ufeffTarikh,Jenis,Kategori,Nota,Jumlah\n' + db.tx.map(x => [x.date, x.type === 'in' ? 'Masuk' : 'Keluar', x.cat, x.note, x.amt / 100].map(q).join(',')).join('\n'), 'text/csv');
+};
+$('restore').onchange = async e => {
+  try {
+    const d = JSON.parse(await e.target.files[0].text());
+    if (!Array.isArray(d.tx)) throw 0;
+    if (confirm('Ganti semua data sekarang dengan backup ini?')) { db = {budget: {}, goals: [], debts: [], ...d}; save(); }
+  } catch { alert('Fail backup tidak sah'); }
+  e.target.value = '';
+};
+$('date').value = local(new Date());
+$('month').value = $('date').value.slice(0, 7);
+$('month').onchange = () => { if (!$('month').value) $('month').value = local(new Date()).slice(0, 7); render(); };
+fillCats(); render();
+</script>
+</body>
+</html>
