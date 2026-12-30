@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="ms">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Jejak Keluarga</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#fff;--ink:#10302e;--soft:#e8f1ef;--go:#0b7a6f;--sos:#d7263d;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#10201f;--ink:#e6f2ef;--soft:#1c3432;--go:#2bb3a3}}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--ink);display:flex;flex-direction:column}
+#map{flex:1;min-height:45%}
+#panel{height:45%;overflow:auto;padding:12px 12px calc(12px + env(safe-area-inset-bottom))}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+button,input{font:inherit;border:0;border-radius:10px;padding:10px 12px;background:var(--soft);color:var(--ink)}
+button{cursor:pointer;font-weight:600}
+input{flex:1;min-width:0}
+.sos{background:var(--sos);color:#fff}
+.on{background:var(--go);color:#fff}
+.m{display:block;width:100%;text-align:left;margin-bottom:6px}
+small{display:block;font-weight:400;opacity:.75}
+#alert{position:fixed;top:env(safe-area-inset-top);left:0;right:0;z-index:999;padding:12px;background:var(--go);color:#fff;text-align:center;display:none}
+</style>
+</head>
+<body>
+<div id="alert" role="alert"></div>
+<div id="map"></div>
+<div id="panel">
+  <div class="row">
+    <button class="sos" id="sos">SOS</button>
+    <button id="checkin">Saya selamat</button>
+    <button id="ghost">Jeda lokasi</button>
+    <button id="place">Tambah zon</button>
+    <button id="invite">Jemput</button>
+  </div>
+  <div id="members"></div>
+  <div class="row"><input id="msg" placeholder="Mesej keluarga" maxlength="200"><button id="send">Hantar</button></div>
+  <div id="feed"></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+// TAMPAL config Firebase di sini. Kalau null, apps jalan dalam mod demo.
+const CONFIG = {
+  apiKey: "AIzaSyBBzm13b9Vfp9zU6JzHb3eb6lvPpWFXxXI",
+  authDomain: "jejak-keluarga-35c3c.firebaseapp.com",
+  databaseURL: "https://jejak-keluarga-35c3c-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "jejak-keluarga-35c3c",
+  appId: "1:337770245671:web:047c4cca2f9eca98bfe802"
+};
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const map = L.map('map').setView([3.139, 101.687], 13);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap'}).addTo(map);
+
+let members = {}, places = {}, feed = {}, uid = 'saya', db, root, ghost = false;
+let battery = null, last = null, trail, centred = false;
+const marks = {}, zones = {}, inside = {}, sosSeen = {};
+const name = (localStorage.getItem('nama') || prompt('Nama anda?') || 'Saya').slice(0, 30);
+localStorage.setItem('nama', name);
+let code = new URLSearchParams(location.hash.slice(1)).get('k') || localStorage.getItem('kod');
+if (!code) code = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => (b % 36).toString(36)).join('');
+localStorage.setItem('kod', code);
+history.replaceState(null, '', '#k=' + code);
+
+function toast(t) {
+  $('alert').textContent = t; $('alert').style.display = 'block';
+  navigator.vibrate?.(300);
+  if (window.Notification?.permission === 'granted') try { new Notification(t); } catch {}
+  clearTimeout(toast.t); toast.t = setTimeout(() => $('alert').style.display = 'none', 6000);
+}
+const fail = e => toast('Gagal: ' + e.message);
+function saveMe(data) {
+  data = {name, at: Date.now(), ...data};
+  if (db) root.child('members/' + uid).update(data).catch(fail);
+  else { members[uid] = {...members[uid], ...data}; render(); }
+}
+function add(path, value) {
+  if (db) root.child(path).push(value).catch(fail);
+  else { (path === 'places' ? places : feed)[Date.now()] = value; render(); }
+}
+const say = text => add('feed', {name, text, at: Date.now()});
+
+function render() {
+  const me = members[uid];
+  $('members').innerHTML = '';
+  for (const [id, m] of Object.entries(members)) {
+    const has = m.lat != null;
+    if (has) {
+      marks[id] ||= L.circleMarker([m.lat, m.lng], {radius: 11, weight: 3, fillOpacity: .9}).addTo(map);
+      marks[id].setLatLng([m.lat, m.lng]).setStyle({color: m.sos ? '#d7263d' : '#0b7a6f'})
+        .bindTooltip(esc(m.name), {permanent: true, direction: 'top'});
+      for (const [pid, p] of Object.entries(places)) {
+        const k = id + pid, now = map.distance([m.lat, m.lng], [p.lat, p.lng]) < p.r;
+        if (k in inside && inside[k] !== now && id !== uid) toast(`${m.name} ${now ? 'sampai di' : 'keluar dari'} ${p.name}`);
+        inside[k] = now;
+      }
+    } else if (marks[id]) { marks[id].remove(); delete marks[id]; }
+    if (m.sos && !sosSeen[id] && id !== uid) toast('KECEMASAN: ' + m.name + ' tekan SOS');
+    sosSeen[id] = m.sos;
+    const info = [];
+    if (!has) info.push('Lokasi tidak dikongsi');
+    else {
+      if (me?.lat != null && id !== uid) info.push((map.distance([me.lat, me.lng], [m.lat, m.lng]) / 1000).toFixed(1) + ' km dari anda');
+      if (m.speed > 3) info.push(Math.round(m.speed) + ' km/j');
+      if (m.top) info.push('laju tertinggi ' + Math.round(m.top));
+    }
+    if (m.battery != null) info.push('bateri ' + m.battery + '%' + (m.battery < 20 ? ' (lemah)' : ''));
+    info.push(Math.round((Date.now() - m.at) / 60000) + ' minit lalu');
+    const b = document.createElement('button');
+    b.className = 'm' + (m.sos ? ' sos' : '');
+    b.innerHTML = esc(m.name) + '<small>' + info.join(', ') + '</small>';
+    b.onclick = () => has && showTrail(id, m);
+    $('members').append(b);
+  }
+  for (const [id, p] of Object.entries(places))
+    zones[id] ||= L.circle([p.lat, p.lng], {radius: p.r, color: '#0b7a6f'}).bindTooltip(esc(p.name)).addTo(map);
+  $('feed').innerHTML = Object.values(feed).sort((a, b) => b.at - a.at).slice(0, 20)
+    .map(f => `<p><b>${esc(f.name)}</b>: ${esc(f.text)} <small>${new Date(f.at).toLocaleString('ms-MY')}</small></p>`).join('');
+}
+
+async function showTrail(id, m) {
+  map.setView([m.lat, m.lng], 16);
+  trail?.remove();
+  if (!db) return;
+  const s = await root.child('trails/' + id).limitToLast(200).get();
+  trail = L.polyline(Object.values(s.val() || {}).map(p => [p.lat, p.lng]), {color: '#0b7a6f'}).addTo(map);
+}
+
+function track() {
+  navigator.geolocation.watchPosition(({coords: c}) => {
+    if (ghost) return;
+    const here = [c.latitude, c.longitude], speed = (c.speed || 0) * 3.6;
+    if (!centred) { map.setView(here, 15); centred = true; }
+    saveMe({lat: here[0], lng: here[1], speed, battery, top: Math.max(speed, members[uid]?.top || 0)});
+    if (db && (!last || map.distance(last, here) > 30)) { add('trails/' + uid, {lat: here[0], lng: here[1], at: Date.now()}); last = here; }
+  }, () => toast('Benarkan akses lokasi untuk berkongsi'), {enableHighAccuracy: true});
+}
+
+$('sos').onclick = () => {
+  const on = !members[uid]?.sos;
+  if (on && !confirm('Hantar SOS kepada keluarga? Ini tidak menghubungi 999.')) return;
+  saveMe({sos: on}); say(on ? 'SOS! Saya perlukan bantuan' : 'SOS dibatalkan');
+  $('sos').textContent = on ? 'Batal SOS' : 'SOS';
+};
+$('checkin').onclick = () => say('Saya selamat');
+$('ghost').onclick = () => {
+  ghost = !ghost;
+  $('ghost').classList.toggle('on', ghost);
+  $('ghost').textContent = ghost ? 'Sambung lokasi' : 'Jeda lokasi';
+  if (ghost) saveMe({lat: null, lng: null, speed: 0});
+};
+$('place').onclick = () => {
+  const n = prompt('Nama zon di tengah peta (cth: Rumah, Sekolah)');
+  const c = map.getCenter();
+  if (n) add('places', {name: n.slice(0, 30), lat: c.lat, lng: c.lng, r: 150});
+};
+$('invite').onclick = () => {
+  if (!db) return toast('Mod demo: pasang Firebase dahulu');
+  navigator.share ? navigator.share({url: location.href}).catch(() => {}) : prompt('Salin link ini', location.href);
+};
+$('send').onclick = () => { const t = $('msg').value.trim(); if (t) { say(t); $('msg').value = ''; } };
+$('msg').onkeydown = e => e.key === 'Enter' && $('send').click();
+document.addEventListener('click', () => window.Notification?.permission === 'default' && Notification.requestPermission(), {once: true});
+
+(async () => {
+  navigator.getBattery?.().then(b => battery = Math.round(b.level * 100));
+  if (CONFIG) {
+    firebase.initializeApp(CONFIG);
+    uid = (await firebase.auth().signInAnonymously()).user.uid;
+    db = firebase.database(); root = db.ref('circles/' + code);
+    saveMe({sos: false});
+    root.child('members').on('value', s => { members = s.val() || {}; render(); });
+    root.child('places').on('value', s => { places = s.val() || {}; render(); });
+    root.child('feed').limitToLast(20).on('value', s => { feed = s.val() || {}; render(); });
+  } else {
+    members = {a: {name: 'Mak (demo)', lat: 3.15, lng: 101.71, battery: 64, at: Date.now()}};
+    saveMe({});
+    toast('Mod demo: data contoh sahaja');
+  }
+  track();
+  setInterval(render, 30000);
+})().catch(fail);
+</script>
+</body>
+</html>
